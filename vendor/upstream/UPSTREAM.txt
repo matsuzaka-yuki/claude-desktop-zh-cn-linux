@@ -1,0 +1,5 @@
+来源: https://github.com/javaht/claude-desktop-zh-cn
+commit: 444414d73d6238091f51429c34b9685067f65a2f
+date: 2026-11-03T11:43:01+08:00
+内置内容: scripts/（补丁逻辑）、resources/（中文词库与配置）、LICENSE、README-upstream.md
+说明: 整份内置以便离线/上游删库后仍可用；更新方式见根目录 README「维护」。
