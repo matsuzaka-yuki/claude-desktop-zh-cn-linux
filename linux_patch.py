@@ -49,6 +49,16 @@ def sudo(*args: str) -> None:
 
 
 def app_version() -> str:
+    """从 app.asar 的 package.json 取版本（/usr/lib/claude-desktop/version 升级后不会更新）。"""
+    src = RES / "app.asar"
+    try:
+        data = src.read_bytes()
+        _hs, _h, header = p.read_asar_header(data, src)
+        blob = p.read_asar_entry(data, _hs, header, "package.json")
+        if blob:
+            return json.loads(blob).get("version", "unknown")
+    except (OSError, ValueError):
+        pass
     try:
         return (APP_DIR / "version").read_text().strip()
     except OSError:
@@ -170,6 +180,43 @@ def shell_catalog(lang: str) -> bytes | None:
     return None
 
 
+LANG_LABELS = {
+    "zh-CN": ("Simplified Chinese (China)", "简体中文 (中国)"),
+    "zh-TW": ("Traditional Chinese (Taiwan)", "繁體中文（台灣）"),
+    "zh-HK": ("Traditional Chinese (Hong Kong)", "繁體中文（香港）"),
+}
+
+
+def extend_language_support(app: Path, lang: str) -> None:
+    """新版语言白名单拆进多个 shared chunk，上游只改第一处，这里全量补齐。
+
+    漏改的 normalizeLocale 会把 locale 校验回 en-US，界面就只剩硬编码文案是中文。
+    """
+    assets = p.find_frontend_assets_dir(app)
+    if assets is None:
+        die("未找到前端 assets 目录")
+    replacement = f'{p.BASE_LANGUAGE_LIST},"{lang}"]'
+    name, local = LANG_LABELS[lang]
+    label = f',"{lang}":{{name:"{name}",localName:"{local}"}}'
+    lists = labels = 0
+    for path in sorted(assets.glob("*.js")):
+        text = path.read_text(encoding="utf-8")
+        new, n = p.LANG_LIST_RE.subn(replacement, text)
+        lists += n
+        if f'"{lang}":{{name:"' not in new:
+            new, m = re.subn(
+                r'"id-ID":\{name:"[^"]*",localName:"[^"]*"\}',
+                lambda mo: mo.group(0) + label,
+                new,
+            )
+            labels += m
+        if new != text:
+            path.write_text(new, encoding="utf-8")
+    print(f"  语言白名单补 {lists} 处，语言名补 {labels} 处")
+    if not lists:
+        die("语言白名单一处都没匹配到，前端结构可能又变了")
+
+
 # ---------------------------------------------------------------- 构建
 def build(lang: str, out_dir: Path) -> None:
     """把中文资源构建到 *out_dir*（不写系统目录）。"""
@@ -199,6 +246,7 @@ def build(lang: str, out_dir: Path) -> None:
     app = work / "Claude.app"
     target = p.prepare_frontend_target(app)
     p.patch_language_whitelist(app, lang)
+    extend_language_support(app, lang)
     p.patch_hardcoded_frontend_strings(app, lang)
     try:
         p.patch_slash_command_menu(app, lang)
@@ -251,10 +299,18 @@ def install(lang: str) -> None:
 
     print("[安装] 备份原始文件并写入系统目录（sudo）")
     ver = app_version()
+    try:
+        backup_ver = (RES / ".zh-orig-version").read_text().strip()
+    except OSError:
+        backup_ver = ""
+    # 包升级后旧备份属于上一个版本，还原会覆盖掉新包文件，必须重做备份
+    refresh = "1" if backup_ver != ver else "0"
+    if refresh == "1":
+        print(f"  包版本已变为 {ver}（旧备份 {backup_ver or '无'}），刷新备份")
     script = f"""
 set -e
 for n in app.asar ion-dist.asar; do
-  if [ ! -f "{RES}/$n.zh-orig" ]; then cp -a "{RES}/$n" "{RES}/$n.zh-orig"; fi
+  if [ "{refresh}" = "1" ] || [ ! -f "{RES}/$n.zh-orig" ]; then cp -a "{RES}/$n" "{RES}/$n.zh-orig"; fi
 done
 install -o root -g root -m 644 "{BUILD}/app.asar" "{RES}/app.asar"
 install -o root -g root -m 644 "{BUILD}/ion-dist.asar" "{RES}/ion-dist.asar"
