@@ -199,7 +199,9 @@ def extend_language_support(app: Path, lang: str) -> None:
     name, local = LANG_LABELS[lang]
     label = f',"{lang}":{{name:"{name}",localName:"{local}"}}'
     lists = labels = 0
-    for path in sorted(assets.glob("*.js")):
+    ion_dist = assets if (assets / "index.html").is_file() else assets.parents[1]
+    targets = sorted(assets.glob("*.js")) + sorted(ion_dist.glob("*.html"))
+    for path in targets:
         text = path.read_text(encoding="utf-8")
         new, n = p.LANG_LIST_RE.subn(replacement, text)
         lists += n

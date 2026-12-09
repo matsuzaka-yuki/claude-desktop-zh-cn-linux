@@ -56,14 +56,14 @@
 
 | 项 | 值 |
 | --- | --- |
-| 包版本 | `claude-desktop 6.28899.6-1`（CachyOS 仓库，源自官方 deb） |
-| 应用版本 | `45.3.3`（`app.asar` 内 `package.json`） |
+| 包版本 | `claude-desktop 18.35363.2-1`（CachyOS 仓库，源自官方 deb） |
+| 应用版本 | `45.6.110`（`app.asar` 内 `package.json`） |
 | 平台 | CachyOS（Arch 系），Wayland / niri |
-| 结果 | 前端 36974 条翻译（9084 条回落英文）、479 个 bundle 共 3851 处硬编码文案、壳层词库取自同版本官方 `zh-Hans` |
+| 结果 | 前端 34485 条翻译（14952 条回落英文）、528 个 bundle 共 3740 处硬编码文案、壳层词库取自同版本官方 `zh-Hans` |
 
-45.x 把语言白名单拆成了 3 份 shared chunk，只补一份会被 `normalizeLocale` 判非法并回退 `en-US`
-（表现为硬编码文案是中文、其余全英文、语言菜单里没有中文）。`extend_language_support()` 会全量补齐
-白名单与语言名，匹配不到直接报错。
+45.x 起语言白名单被拆成多份（assets 里的 shared chunk，以及 `ion-dist/index.html` 内联脚本），
+只补一份会被 `normalizeLocale` 判非法并回退 `en-US`（表现为硬编码文案是中文、其余全英文、
+语言菜单里没有中文）。`extend_language_support()` 会把这些文件和语言名一起补齐，匹配不到直接报错。
 
 ## 维护
 
