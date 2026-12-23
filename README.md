@@ -33,9 +33,9 @@
 
 | 目标文件 | 改动 |
 | --- | --- |
-| `resources/ion-dist.asar` | 前端语言白名单加入 `zh-CN`；`Intl.DisplayNames` 语言名补丁；401 个前端 bundle 的硬编码文案（3827 处）；斜杠菜单「英文命令 + 中文说明」；新增 `i18n/zh-CN.json`（39810 条，与当前版本 `en-US.json` 逐 key 合并，新 key 回落英文）、`i18n/dynamic/zh-CN.json` |
-| `resources/app.asar` | 新增 `resources/i18n/zh-CN.json`（724 条，内容取**同版本官方** `resources/i18n/zh-Hans.json`），供主进程原生菜单/托盘取词 |
-| `~/.config/Claude/config.json` | `"locale": "zh-CN"` |
+| `resources/ion-dist.asar` | 前端语言白名单加入 `zh-CN`（含 shared chunk 与 `index.html` 内联脚本共 5 处）；`Intl.DisplayNames` 语言名补丁；525 个前端 bundle 的硬编码文案（2865 处）；斜杠菜单「英文命令 + 中文说明」；新增 `i18n/zh-CN.json`（31040 条翻译 + 30844 条回落英文，与当前版本 `en-US.json` 逐 key 合并）、`i18n/dynamic/zh-CN.json` |
+| `resources/app.asar` | 新增 `resources/i18n/zh-CN.json`（2466 条，内容取**同版本官方** `resources/i18n/zh-Hans.json`），供主进程原生菜单/托盘取词 |
+| `~/.config/Claude/config.json`、`~/.config/Claude-3p/config.json` | `"locale": "zh-CN"` |
 
 安全性约定：
 
@@ -56,10 +56,10 @@
 
 | 项 | 值 |
 | --- | --- |
-| 包版本 | `claude-desktop 18.35363.2-1`（CachyOS 仓库，源自官方 deb） |
-| 应用版本 | `45.6.110`（`app.asar` 内 `package.json`） |
+| 包版本 | `claude-desktop 19.39161.7-1`（CachyOS 仓库，源自官方 deb） |
+| 应用版本 | `19.39161.7`（`app.asar` 内 `package.json`） |
 | 平台 | CachyOS（Arch 系），Wayland / niri |
-| 结果 | 前端 34485 条翻译（14952 条回落英文）、528 个 bundle 共 3740 处硬编码文案、壳层词库取自同版本官方 `zh-Hans` |
+| 结果 | 前端 31040 条翻译（30844 条回落英文）、525 个 bundle 共 2865 处硬编码文案、壳层词库取自同版本官方 `zh-Hans`（2466 条） |
 
 45.x 起语言白名单被拆成多份（assets 里的 shared chunk，以及 `ion-dist/index.html` 内联脚本），
 只补一份会被 `normalizeLocale` 判非法并回退 `en-US`（表现为硬编码文案是中文、其余全英文、

@@ -37,7 +37,10 @@ RES = Path(os.environ.get("CLAUDE_RESOURCES", "/usr/lib/claude-desktop/resources
 APP_DIR = RES.parent
 BUILD = BASE / "build"
 WORK_ROOT = Path(os.environ.get("ZH_WORK_ROOT", "/home/youxi/.cache/claude-zh-patch"))
-CONFIG = Path.home() / ".config" / "Claude" / "config.json"
+CONFIGS = [
+    Path.home() / ".config" / "Claude" / "config.json",
+    Path.home() / ".config" / "Claude-3p" / "config.json",
+]
 
 
 def die(msg: str) -> None:
@@ -320,11 +323,12 @@ echo "{ver}" > "{RES}/.zh-orig-version"
 """
     subprocess.run(["sudo", "bash", "-c", script], check=True)
 
-    if CONFIG.exists():
-        cfg = json.loads(CONFIG.read_text())
-        cfg["locale"] = lang
-        CONFIG.write_text(json.dumps(cfg, ensure_ascii=False, indent="\t"))
-        print(f"  已设置 {CONFIG}: locale={lang}")
+    for cfg_path in CONFIGS:
+        if cfg_path.exists():
+            cfg = json.loads(cfg_path.read_text())
+            cfg["locale"] = lang
+            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent="\t"))
+            print(f"  已设置 {cfg_path}: locale={lang}")
     print("\n完成！重新打开 Claude Desktop 即为中文界面。")
     print("还原英文: ./install.sh --restore")
 
@@ -345,10 +349,11 @@ done
 rm -f "{RES}/.zh-orig-version"
 """
     subprocess.run(["sudo", "bash", "-c", script], check=True)
-    if CONFIG.exists():
-        cfg = json.loads(CONFIG.read_text())
-        cfg["locale"] = "en-US"
-        CONFIG.write_text(json.dumps(cfg, ensure_ascii=False, indent="\t"))
+    for cfg_path in CONFIGS:
+        if cfg_path.exists():
+            cfg = json.loads(cfg_path.read_text())
+            cfg["locale"] = "en-US"
+            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent="\t"))
     print("完成，请重新打开 Claude Desktop。")
 
 
