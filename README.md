@@ -5,18 +5,12 @@
 词库与补丁逻辑来自 [javaht/claude-desktop-zh-cn](https://github.com/javaht/claude-desktop-zh-cn)（已整份内置在
 `vendor/upstream/`，见其中的 `UPSTREAM.txt` 记录来源 commit）。
 
-## 为什么要单独维护这一版
+## 为什么还要单独维护这一版
 
-上游 `install-linux.sh` 只认旧布局：
-
-| 上游假设 | 现在的实际情况 |
-| --- | --- |
-| `resources/ion-dist/`（未打包目录） | `resources/ion-dist.asar`（4.29+ 起前端整体打包） |
-| `resources/en-US.json`（壳层词库散文件） | `app.asar` 内的 `resources/i18n/en-US.json` |
-| 靠改 `app.asar` 注入在线页面 DOM 汉化 | 上游已放弃该做法，删掉了相关函数，Linux 脚本因此失效 |
-
-所以本仓库直接用上游的 `patch_claude_zh_cn.py`（macOS 侧逻辑，已支持 `ion-dist.asar` 的解包/重打包），
-自己实现 Linux 适配：解包 → 打补丁 → 重打包 → 装回系统目录。
+上游现在已自带 `scripts/patch_linux_asar.py` 与 `scripts/install_linux.sh`，本仓库在上游基础上保留自己的
+`stage / install / uninstall` 流程和 `resources/*.zh-orig` 备份位置，方便直接装进 CachyOS 的
+`/usr/lib/claude-desktop/resources`。`linux_patch.py` 只调用上游的 `patch_linux_asar.patch()`（前端）
+和 `patch_desktop_shell_asar()`（壳层词库），不再自己维护补丁逻辑。
 
 ## 用法
 
@@ -33,15 +27,14 @@
 
 | 目标文件 | 改动 |
 | --- | --- |
-| `resources/ion-dist.asar` | 前端语言白名单加入 `zh-CN`（含 shared chunk 与 `index.html` 内联脚本共 5 处）；`Intl.DisplayNames` 语言名补丁；525 个前端 bundle 的硬编码文案（2865 处）；斜杠菜单「英文命令 + 中文说明」；新增 `i18n/zh-CN.json`（31040 条翻译 + 30844 条回落英文，与当前版本 `en-US.json` 逐 key 合并）、`i18n/dynamic/zh-CN.json` |
-| `resources/app.asar` | 新增 `resources/i18n/zh-CN.json`（2466 条，内容取**同版本官方** `resources/i18n/zh-Hans.json`），供主进程原生菜单/托盘取词 |
-| `~/.config/Claude/config.json`、`~/.config/Claude-3p/config.json` | `"locale": "zh-CN"` |
+| `resources/ion-dist.asar` | 前端语言白名单与 `index.html` 注册 `zh-Hans`（3 处 + 默认语言脚本）；`Intl.DisplayNames` 语言名补丁；`i18n/zh-Hans.json`（74646 条）与仅存在于 JS 的 1943 条词条；`i18n/frame-shell/zh-Hans.json`（3610 条）、`i18n/dynamic/zh-Hans.json`（42 条）；443 个 bundle 共 2583 处硬编码文案；斜杠菜单「英文命令 + 中文说明」；英文界面反向还原层与动态补译层 |
+| `resources/app.asar` | 在官方 `resources/i18n/zh-Hans.json` 基础上补全 21 条壳层词条与 6010 条独立窗口词条，供主进程原生菜单/托盘取词 |
+| `~/.config/Claude/config.json`、`~/.config/Claude-3p/config.json` | `"locale": "zh-Hans"` |
 
 安全性约定：
 
-- `app.asar` 是主进程包，重打包时逐个条目保字节复制，只新增一个文件；`unpacked` / `executable`
-  标记全部保留（3 个 unpacked、3 个 executable），构建后自检条目数与文件大小。
-- 未修改的 asar 条目字节级一致；`en-US.json` 保持英文（不覆盖），随时可切回英文。
+- `app.asar` 只追加/更新 `zh-Hans` 词表条目，其余条目原样保留；未修改的 asar 条目字节级一致；
+  `en-US.json` 保持英文（不覆盖），随时可切回英文。
 - Linux 版 Electron 不校验 `ElectronAsarIntegrity`，因此不需要像 macOS 那样同步 hash。
 
 ## 备份、升级与还原
@@ -56,14 +49,13 @@
 
 | 项 | 值 |
 | --- | --- |
-| 包版本 | `claude-desktop 19.39161.7-1`（CachyOS 仓库，源自官方 deb） |
-| 应用版本 | `19.39161.7`（`app.asar` 内 `package.json`） |
+| 包版本 | `claude-desktop 20.3155.1-1`（CachyOS 仓库，源自官方 deb） |
+| 应用版本 | `20.3155.1`（`app.asar` 内 `package.json`） |
 | 平台 | CachyOS（Arch 系），Wayland / niri |
-| 结果 | 前端 31040 条翻译（30844 条回落英文）、525 个 bundle 共 2865 处硬编码文案、壳层词库取自同版本官方 `zh-Hans`（2466 条） |
+| 结果 | 前端 74646 条翻译 + 1943 条 JS-only 词条、443 个 bundle 共 2583 处硬编码文案、frame-shell 3610 条、dynamic 42 条、壳层补全 21 + 6010 条 |
 
-45.x 起语言白名单被拆成多份（assets 里的 shared chunk，以及 `ion-dist/index.html` 内联脚本），
-只补一份会被 `normalizeLocale` 判非法并回退 `en-US`（表现为硬编码文案是中文、其余全英文、
-语言菜单里没有中文）。`extend_language_support()` 会把这些文件和语言名一起补齐，匹配不到直接报错。
+19.56994+ 起前端不再随包附带 `i18n/en-US.json`，运行时语言代码改为 `zh-Hans` / `zh-Hant`，
+上游已适配；`linux_patch.py` 直接沿用，只把 locale 写进两个 Claude 配置目录。
 
 ## 维护
 
@@ -82,14 +74,14 @@ cp -a "$tmp/LICENSE" vendor/upstream/ && cp -a "$tmp/README.md" vendor/upstream/
 ( cd "$tmp" && git rev-parse HEAD ) > /tmp/upst && sed -i "s/^commit: .*/commit: $(cat /tmp/upst)/" vendor/upstream/UPSTREAM.txt
 ```
 
-若 Claude 再次改前端结构导致锚点失效，`stage` 会直接报错（`未找到语言白名单` / 重打包结构校验失败）；
+若 Claude 再次改前端结构导致锚点失效，`stage` 会直接报错（未注册语言白名单 / 重打包结构校验失败）；
 斜杠菜单锚点不匹配时只会 `WARNING` 跳过，不影响其余汉化。
 
 ## 目录
 
 ```
 install.sh           一键入口
-linux_patch.py       Linux 适配脚本（解包/补丁/重打包/安装/还原）
+linux_patch.py       Linux 入口（调用上游前端/壳层补丁 + 备份/安装/还原）
 vendor/upstream/     内置上游补丁逻辑与中文词库（含来源 commit）
 build/               构建产物（已 gitignore，可由 stage 重新生成）
 ```

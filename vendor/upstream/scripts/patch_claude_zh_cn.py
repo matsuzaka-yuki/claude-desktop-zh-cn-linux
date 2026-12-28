@@ -142,24 +142,70 @@ def elapsed_since(start: float) -> str:
     return f"{time.perf_counter() - start:.1f}s"
 
 LANG_LIST_RE = re.compile(
-    r'\["en-US","de-DE","fr-FR","ko-KR","ja-JP","es-419","es-ES","it-IT","hi-IN","pt-BR","id-ID"(?:(?:,"zh-CN")|(?:,"zh-TW")|(?:,"zh-HK"))*\]'
+    r'\["en-US","de-DE","fr-FR","ko-KR","ja-JP","es-419","es-ES","it-IT","hi-IN","pt-BR","id-ID"'
+    r'(?:(?:,"zh-CN")|(?:,"zh-TW")|(?:,"zh-HK")|(?:,"zh-Hans")|(?:,"zh-Hant"))*\]'
 )
 BASE_LANGUAGE_LIST = '["en-US","de-DE","fr-FR","ko-KR","ja-JP","es-419","es-ES","it-IT","hi-IN","pt-BR","id-ID"'
+
+# 官方 Claude Desktop 使用 BCP-47 代码 zh-Hans / zh-Hant（桌面壳层词库只有这两种）；
+# 仓库词表仍按 zh-CN / zh-TW / zh-HK 维护，这里做资源查找用的别名。
+RESOURCE_LANG_ALIASES = {
+    "zh-Hans": "zh-CN",
+    "zh-Hant": "zh-TW",
+}
+
+RUNTIME_LOCALE_MAP = {
+    "zh-CN": "zh-Hans",
+    "zh-TW": "zh-Hant",
+    "zh-HK": "zh-Hant",
+}
+
+INDEX_HTML_DEFAULT_LOCALE_START = "/*__claudeZhDefaultLocaleStart*/"
+INDEX_HTML_DEFAULT_LOCALE_END = "/*__claudeZhDefaultLocaleEnd*/"
+INDEX_HTML_DEFAULT_LOCALE_RE = re.compile(
+    r"<script>\s*/\*__claudeZhDefaultLocaleStart\*/[\s\S]*?/\*__claudeZhDefaultLocaleEnd\*/\s*</script>",
+)
+
+
+def resolve_runtime_locale(app: Path, lang_code: str) -> str:
+    """Resolve the runtime locale code supported by *app* (zh-Hans/zh-Hant on 5.x+)."""
+    mapped = RUNTIME_LOCALE_MAP.get(lang_code, lang_code)
+    if mapped == lang_code:
+        return lang_code
+    app_asar = app / APP_ASAR_REL
+    if not app_asar.is_file():
+        return lang_code
+    try:
+        data = app_asar.read_bytes()
+        _header_size, _header_string, header = read_asar_header(data, app_asar)
+        if asar_entry(header, f"resources/i18n/{mapped}.json") is not None:
+            return mapped
+    except Exception:
+        return lang_code
+    return lang_code
+
+
+def resource_language_code(lang_code: str) -> str:
+    """Map a runtime locale code to the repository resource suffix."""
+    return RESOURCE_LANG_ALIASES.get(lang_code, lang_code)
 
 
 def get_language_config(lang_code: str) -> dict[str, Any]:
     """Return file paths and settings for the given language code."""
+    resource_code = resource_language_code(lang_code)
     return {
         "lang_code": lang_code,
-        "frontend_translation": RESOURCES / f"frontend-{lang_code}.json",
-        "frontend_hardcoded": RESOURCES / f"frontend-hardcoded-{lang_code}.json",
-        "desktop_translation": RESOURCES / f"desktop-{lang_code}.json",
-        "localizable_strings": RESOURCES / f"Localizable-{lang_code}.strings" if (RESOURCES / f"Localizable-{lang_code}.strings").exists() else RESOURCES / "Localizable.strings",
-        "statsig_translation": RESOURCES / f"statsig-{lang_code}.json",
+        "frontend_translation": RESOURCES / f"frontend-{resource_code}.json",
+        "frontend_hardcoded": RESOURCES / f"frontend-hardcoded-{resource_code}.json",
+        "desktop_translation": RESOURCES / f"desktop-{resource_code}.json",
+        "localizable_strings": RESOURCES / f"Localizable-{resource_code}.strings" if (RESOURCES / f"Localizable-{resource_code}.strings").exists() else RESOURCES / "Localizable.strings",
+        "statsig_translation": RESOURCES / f"statsig-{resource_code}.json",
         "label": {
             "zh-CN": "简体中文",
             "zh-TW": "繁體中文（台灣）",
             "zh-HK": "繁體中文（香港）",
+            "zh-Hans": "简体中文",
+            "zh-Hant": "繁體中文",
         }.get(lang_code, lang_code),
     }
 
@@ -278,18 +324,22 @@ def patch_language_whitelist(app: Path, lang_code: str) -> Path:
 
     replacement = f'{BASE_LANGUAGE_LIST},"{lang_code}"]'
 
+    patched_files: list[Path] = []
     for path in candidates:
         text = path.read_text(encoding="utf-8")
         if LANG_LIST_RE.search(text):
-            # Claude 2.9939.2 起同一 bundle 内有多份语言白名单（导航语言解析与
-            # 语言可用性校验各一份），必须全部补上，漏一份该路径就会把 zh 回退
-            # 成 en-US。正则会吞掉已存在的 zh 项，重复运行是幂等的。
+            # Claude 2.9939.2 起有多份语言白名单（导航语言解析与语言可用性校验各一份），
+            # 必须全部补上，漏一份该路径就会把 zh 回退成 en-US。4.16336 起这两份被拆进
+            # 不同 chunk（shared-123 与 shared-62），不能只补第一个命中的文件。
+            # 正则会吞掉已存在的 zh 项，重复运行是幂等的。
             patched, occurrences = LANG_LIST_RE.subn(replacement, text)
             path.write_text(patched, encoding="utf-8")
+            patched_files.append(path)
             print(f"Patched language whitelist: {path.name} ({occurrences} occurrence(s))")
-            return path
 
-    raise SystemExit("Could not patch language whitelist. Claude's bundle format may have changed.")
+    if not patched_files:
+        raise SystemExit("Could not patch language whitelist. Claude's bundle format may have changed.")
+    return patched_files[0]
 
 
 def patch_language_display_names(app: Path) -> None:
@@ -303,7 +353,7 @@ def patch_language_display_names(app: Path) -> None:
         raise SystemExit(f"Cannot find frontend index bundle in {assets_dir}")
 
     marker = "__claudeZhLabelPatch"
-    patch = ';(()=>{const e=Intl.DisplayNames&&Intl.DisplayNames.prototype;if(!e||e.__claudeZhLabelPatch)return;const n=e.of;e.of=function(e){const t=String(e);return t==="zh-CN"?"简体中文":t==="zh-HK"?"繁體中文（香港）":t==="zh-TW"?"繁體中文（台灣）":n.call(this,e)},Object.defineProperty(e,"__claudeZhLabelPatch",{value:!0})})();'
+    patch = ';(()=>{const e=Intl.DisplayNames&&Intl.DisplayNames.prototype;if(!e||e.__claudeZhLabelPatch)return;const n=e.of;e.of=function(e){const t=String(e);return t==="zh-CN"||t==="zh-Hans"?"简体中文":t==="zh-HK"?"繁體中文（香港）":t==="zh-TW"?"繁體中文（台灣）":t==="zh-Hant"?"繁體中文":n.call(this,e)},Object.defineProperty(e,"__claudeZhLabelPatch",{value:!0})})();'
     for path in candidates:
         text = path.read_text(encoding="utf-8")
         if marker in text:
@@ -311,6 +361,105 @@ def patch_language_display_names(app: Path) -> None:
             continue
         path.write_text(text + patch, encoding="utf-8")
         print(f"Patched language display names: {path.name}")
+
+
+def build_index_html_default_locale_script(lang_code: str, runtime_locale: str) -> str:
+    target_json = json.dumps(runtime_locale, ensure_ascii=False)
+    stamp_json = json.dumps(f"{runtime_locale}:{lang_code}", ensure_ascii=False)
+    body = (
+        f"(()=>{{try{{var k=\"__claude_zh_patch_locale__\",t={target_json},s={stamp_json},"
+        "c=localStorage.getItem(\"spa:locale\");"
+        "if(localStorage.getItem(k)!==s||!c||(c!==t&&(c===\"zh-CN\"||c===\"zh-TW\"||c===\"zh-HK\"||c===\"zh-Hans\"||c===\"zh-Hant\"))){"
+        "localStorage.setItem(k,s);localStorage.setItem(\"spa:locale\",t);localStorage.removeItem(\"spa:locale-source\")}"
+        "}catch{}})()"
+    )
+    return f"<script>{INDEX_HTML_DEFAULT_LOCALE_START}{body}{INDEX_HTML_DEFAULT_LOCALE_END}</script>"
+
+
+def patch_frontend_index_html_file(
+    index_html: Path, lang_code: str, runtime_locale: str | None = None
+) -> bool:
+    if not index_html.is_file():
+        return False
+    target_locale = runtime_locale or lang_code
+    text = index_html.read_text(encoding="utf-8")
+    updated = LANG_LIST_RE.sub(f'{BASE_LANGUAGE_LIST},"{target_locale}"]', text)
+
+    script_tag = build_index_html_default_locale_script(lang_code, target_locale)
+    if INDEX_HTML_DEFAULT_LOCALE_RE.search(updated):
+        updated = INDEX_HTML_DEFAULT_LOCALE_RE.sub(lambda _m: script_tag, updated, count=1)
+    elif re.search(r"<head\b|<script\b", updated, re.IGNORECASE):
+        charset_match = re.search(r"<meta\b[^>]*charset\s*=[^>]*>", updated, re.IGNORECASE)
+        if charset_match is not None:
+            pos = charset_match.end()
+            updated = updated[:pos] + script_tag + updated[pos:]
+        else:
+            head_match = re.search(r"<head\b[^>]*>", updated, re.IGNORECASE)
+            if head_match is not None:
+                pos = head_match.end()
+                updated = updated[:pos] + script_tag + updated[pos:]
+            else:
+                updated = script_tag + updated
+
+    if updated == text:
+        return False
+    index_html.write_text(updated, encoding="utf-8")
+    return True
+
+
+def patch_frontend_index_html(
+    app: Path, lang_code: str, runtime_locale: str | None = None
+) -> bool:
+    index_html = app / FRONTEND_DIR_REL / "index.html"
+    changed = patch_frontend_index_html_file(index_html, lang_code, runtime_locale)
+    if changed:
+        print(f"Patched frontend index.html default locale: {runtime_locale or lang_code}")
+    return changed
+
+
+def install_frame_shell_locale_in(
+    frontend_dir: Path, resource_code: str, runtime_locale: str
+) -> int:
+    """Install the frame-shell catalog and register it in the shipped meta list."""
+    html = frontend_dir / "frame-shell.html"
+    resource_code = resource_language_code(resource_code)
+    source = RESOURCES / f"frame-shell-{resource_code}.json"
+    if not html.is_file() or not source.is_file():
+        return 0
+    messages = load_json(source)
+    if not isinstance(messages, dict):
+        raise SystemExit(f"frame-shell 词表格式不受支持: {source}")
+
+    text = html.read_text(encoding="utf-8")
+    meta = re.search(r'<meta name="frame-shell-i18n"([^>]*)>', text)
+    if meta is None:
+        # 没有注册锚点时不要留下没人读取的词表文件。
+        return 0
+    attrs = meta.group(1)
+
+    def attributes(name: str) -> list[str]:
+        match = re.search(rf'{name}="([^"]*)"', attrs)
+        return [item for item in (match.group(1).split(",") if match else []) if item]
+
+    shipped = attributes("data-shipped")
+    catalogs = [item for item in attributes("data-catalogs") if not item.startswith(runtime_locale + ":")]
+    if runtime_locale not in shipped:
+        shipped.append(runtime_locale)
+    target = frontend_dir / "i18n" / "frame-shell" / f"{runtime_locale}.json"
+    save_json(target, messages)
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()[:8]
+    catalogs.append(f"{runtime_locale}:{digest}")
+    updated_attrs = attrs
+    for name, values in (("data-shipped", shipped), ("data-catalogs", catalogs)):
+        value = ",".join(values)
+        if re.search(rf'{name}="[^"]*"', updated_attrs):
+            updated_attrs = re.sub(rf'{name}="[^"]*"', f'{name}="{value}"', updated_attrs)
+        else:
+            updated_attrs += f' {name}="{value}"'
+    updated = text[: meta.start(1)] + updated_attrs + text[meta.end(1):]
+    if updated != text:
+        html.write_text(updated, encoding="utf-8")
+    return len(messages)
 
 
 def load_frontend_hardcoded_replacements(lang_code: str) -> list[tuple[str, str]]:
@@ -346,6 +495,61 @@ def is_structural_js_literal_context(text: str, literal_start: int) -> bool:
     return STRUCTURAL_JS_LITERAL_CONTEXT_RE.search(short_prefix) is not None
 
 
+def is_quoted_property_key(text: str, start: int, end: int) -> bool:
+    """判断带引号的命中是否是用作对象键或 switch 分支的标识。
+
+    这类字符串是查表用的键（例如模型选择器把服务端英文标签映射到消息 id），
+    替换成中文会让按英文键的查找失败、回退显示英文原文，也可能改变分支逻辑。
+    """
+    after = text[end : end + 8]
+    if re.match(r"\s*:", after) is None:
+        return False
+    index = start - 1
+    while index >= 0 and text[index] in " \t\r\n":
+        index -= 1
+    if index < 0:
+        return True
+    if text[index] in "{,":
+        return True
+    prefix = text[max(0, start - 16) : start]
+    return re.search(r"\bcase\s*$", prefix) is not None
+
+
+def is_quoted_lookup_operand(text: str, start: int, end: int) -> bool:
+    """判断带引号的命中是否在查表/比较位置，而不是展示文案。
+
+    形如 ``mapping["Software Engineer"]`` 的中括号取值、``x === "Untitled"``
+    的相等比较，以及 ``case "Theme"`` 的分支标签，都是数据标识；替换后会和
+    英文数据失配，可能让 ``formatMessage(undefined)`` 抛错或让分支失效。
+    """
+    before = text[:start]
+    stripped = before.rstrip(" \t\r\n")
+    if stripped.endswith("["):
+        index = len(stripped) - 2
+        while index >= 0 and stripped[index] in " \t\r\n":
+            index -= 1
+        if index >= 0 and (stripped[index].isalnum() or stripped[index] in "_$])'\"`."):
+            return True
+    tail = re.search(r"(===|!==|==|!=)\s*$", before)
+    if tail is not None:
+        return True
+    return re.search(r"\bcase\s*$", before) is not None
+
+
+_RELEASE_NOTES_ENTRY_RE = re.compile(
+    r'surface:"[^"]{1,24}",kind:"(?:feat|fix|improvement)",text:'
+)
+
+
+def is_release_notes_bundle(text: str) -> bool:
+    """判断 chunk 是否内嵌「更新日志」条目数据。
+
+    条目正文是发布说明原文，不是界面文案；静态替换会在正文里逐词命中
+    界面词表，产生中英混排的日志条目。界面标题仍由 i18n 词表提供译文。
+    """
+    return len(_RELEASE_NOTES_ENTRY_RE.findall(text)) >= 2
+
+
 def replace_frontend_hardcoded_text(
     text: str,
     source: str,
@@ -355,28 +559,147 @@ def replace_frontend_hardcoded_text(
     if STRUCTURAL_JS_IDENTIFIER_RE.fullmatch(source) or source in STRUCTURAL_JS_LITERAL_REPLACEMENTS:
         return text, 0
 
-    if not is_plain_ui_text_replacement(source):
-        count = text.count(source)
-        if count:
-            text = text.replace(source, target)
-        return text, count
-
-    if pattern is None:
-        pattern = re.compile(r'(?P<quote>["\'`])' + re.escape(source) + r"(?P=quote)")
+    quoted = re.fullmatch(r"""(["'])([^"'\n]+)\1""", source)
     replacement_count = 0
 
-    def replace_match(match: re.Match[str]) -> str:
+    def guarded_replace(match: re.Match[str], replacement: str) -> str:
         nonlocal replacement_count
         if is_structural_js_literal_context(text, match.start()):
             return match.group(0)
+        if is_quoted_property_key(text, match.start(), match.end()):
+            return match.group(0)
+        if is_quoted_lookup_operand(text, match.start(), match.end()):
+            return match.group(0)
+        if _is_translated_default_message(text, match.start(), match.end()):
+            return match.group(0)
+        if _is_translated_default_message_content(text, match.start(), match.end()):
+            return match.group(0)
         replacement_count += 1
+        return replacement
+
+    if quoted is not None and quoted.group(2).strip():
+        # 词表里带引号的条目用于精确匹配同引号的字面量（如 "Appearance"）；
+        # 逐处命中同样要避开对象键和已有译文的 defaultMessage。
+        quote, inner = quoted.group(1), quoted.group(2)
+        if len(target) >= 2 and target[0] == target[-1] and target[0] in "\"'`":
+            target_inner = target[1:-1]
+        else:
+            target_inner = target
+        literal_pattern = re.compile(re.escape(quote) + re.escape(inner) + re.escape(quote))
+        return (
+            literal_pattern.sub(
+                lambda match: guarded_replace(match, f"{quote}{target_inner}{quote}"),
+                text,
+            ),
+            replacement_count,
+        )
+
+    default_message = re.fullmatch(
+        r'defaultMessage:"((?:[^"\\]|\\.)*)"(?:,id:"([^"]+)")?', source
+    )
+    if default_message is not None:
+        source_id = default_message.group(2)
+        if source_id is not None:
+            if source_id in _WORKER_TRANSLATED_MESSAGE_IDS:
+                return text, 0
+            count = text.count(source)
+            if count:
+                text = text.replace(source, target)
+            return text, count
+        compound_pattern = re.compile(re.escape(source))
+        compound_count = 0
+
+        def replace_compound(match: re.Match[str]) -> str:
+            nonlocal compound_count
+            after = text[match.end() : match.end() + 96]
+            id_match = re.match(r'\s*,\s*id:"([^"]+)"', after)
+            if id_match and id_match.group(1) in _WORKER_TRANSLATED_MESSAGE_IDS:
+                return match.group(0)
+            compound_count += 1
+            return target
+
+        return compound_pattern.sub(replace_compound, text), compound_count
+
+    if not is_plain_ui_text_replacement(source):
+        if source not in text:
+            return text, 0
+        literal_pattern = re.compile(re.escape(source))
+        literal_count = 0
+
+        def replace_literal(match: re.Match[str]) -> str:
+            nonlocal literal_count
+            if _is_translated_default_message_content(text, match.start(), match.end()):
+                return match.group(0)
+            literal_count += 1
+            return target
+
+        return literal_pattern.sub(replace_literal, text), literal_count
+
+    if pattern is None:
+        pattern = re.compile(r'(?P<quote>["\'`])' + re.escape(source) + r"(?P=quote)")
+
+    def replace_match(match: re.Match[str]) -> str:
         quote = match.group("quote")
-        return f"{quote}{target}{quote}"
+        return guarded_replace(match, f"{quote}{target}{quote}")
 
     return pattern.sub(replace_match, text), replacement_count
 
 
+def _is_translated_default_message(text: str, start: int, end: int) -> bool:
+    """跳过已有 i18n 译文的 defaultMessage，让运行时切换语言仍能还原英文。"""
+    if not _WORKER_TRANSLATED_MESSAGE_IDS:
+        return False
+    before = text[max(0, start - 24) : start]
+    if re.search(r"defaultMessage:\s*$", before) is None:
+        return False
+    after = text[end : end + 96]
+    id_match = re.match(r'\s*,\s*id:"([^"]+)"', after)
+    return bool(id_match and id_match.group(1) in _WORKER_TRANSLATED_MESSAGE_IDS)
+
+
+def _default_message_id_at(text: str, position: int) -> str | None:
+    """返回 *position* 所在 defaultMessage 字面量的消息 id（含长文中间片段）。"""
+    marker = 'defaultMessage:"'
+    index = text.rfind(marker, max(0, position - 200_000), position + 1)
+    if index < 0:
+        return None
+    content_start = index + len(marker)
+    if position < content_start:
+        return None
+    cursor = content_start
+    while cursor < position:
+        if text[cursor] == "\\":
+            cursor += 2
+            continue
+        if text[cursor] == '"':
+            return None
+        cursor += 1
+    cursor = position
+    while cursor < len(text):
+        char = text[cursor]
+        if char == "\\":
+            cursor += 2
+            continue
+        if char == '"':
+            break
+        cursor += 1
+    if cursor >= len(text):
+        return None
+    after = text[cursor + 1 : cursor + 100]
+    id_match = re.match(r'\s*,\s*id:"([^"]+)"', after)
+    return id_match.group(1) if id_match else None
+
+
+def _is_translated_default_message_content(text: str, start: int, end: int) -> bool:
+    """长文档等按内容直接替换时，判断命中是否落在已有译文的 defaultMessage 内。"""
+    if not _WORKER_TRANSLATED_MESSAGE_IDS:
+        return False
+    message_id = _default_message_id_at(text, start)
+    return message_id is not None and message_id in _WORKER_TRANSLATED_MESSAGE_IDS
+
+
 _WORKER_RULES: list[tuple[str, str, "re.Pattern[str] | None"]] = []
+_WORKER_TRANSLATED_MESSAGE_IDS: set[str] = set()
 
 
 def _prepare_hardcoded_rules(
@@ -398,20 +721,30 @@ def _prepare_hardcoded_rules(
     ]
 
 
-def _init_patch_worker(replacement_items: list[tuple[str, str]]) -> None:
-    global _WORKER_RULES
+def _init_patch_worker(
+    replacement_items: list[tuple[str, str]],
+    translated_message_ids: set[str] | None = None,
+) -> None:
+    global _WORKER_RULES, _WORKER_TRANSLATED_MESSAGE_IDS
     _WORKER_RULES = _prepare_hardcoded_rules(replacement_items)
+    _WORKER_TRANSLATED_MESSAGE_IDS = translated_message_ids or set()
 
 
 def _patch_frontend_file(path_str: str) -> tuple[bool, int]:
     path = Path(path_str)
     text = path.read_text(encoding="utf-8")
+    # 更新日志条目正文保持原文，避免逐词替换成中英混排。
+    if is_release_notes_bundle(text):
+        return False, 0
     # 任何替换（引号包裹或直接替换）都要求原文至少出现一次，粗筛可跳过绝大多数无命中文件。
     if not any(source in text for source, _, _ in _WORKER_RULES):
         return False, 0
     patched = text
     count = 0
     for source, target, pattern in _WORKER_RULES:
+        # 前一条规则可能生成下一条规则的原文，因此按当前文本粗筛。
+        if pattern is not None and source not in patched:
+            continue
         patched, occurrences = replace_frontend_hardcoded_text(patched, source, target, pattern)
         if occurrences:
             count += occurrences
@@ -421,7 +754,7 @@ def _patch_frontend_file(path_str: str) -> tuple[bool, int]:
     return False, 0
 
 
-def patch_hardcoded_frontend_strings(app: Path, lang_code: str) -> None:
+def patch_hardcoded_frontend_strings(app: Path, lang_code: str, install_dynamic: bool = True) -> None:
     start = time.perf_counter()
     assets_dir = find_frontend_assets_dir(app)
     if assets_dir is None:
@@ -433,6 +766,24 @@ def patch_hardcoded_frontend_strings(app: Path, lang_code: str) -> None:
         key=lambda item: len(item[0]),
         reverse=True,
     )
+    frontend_catalog = load_json(get_language_config(lang_code)["frontend_translation"])
+    translated_message_ids = {
+        key
+        for key, value in frontend_catalog.items()
+        if isinstance(value, str) and value.strip()
+    }
+    # dynamic / statsig 词表与前端主词表分开合并；其中的消息同样由 react-intl
+    # 按语言包提供译文，不需要静态替换。
+    resource_code = resource_language_code(lang_code)
+    for catalog_name in ("dynamic", "statsig"):
+        catalog_path = RESOURCES / f"{catalog_name}-{resource_code}.json"
+        if catalog_path.exists():
+            catalog = load_json(catalog_path)
+            translated_message_ids.update(
+                key
+                for key, value in catalog.items()
+                if isinstance(value, str) and value.strip()
+            )
     js_files = sorted(assets_dir.glob("*.js"))
     total_files = len(js_files)
 
@@ -466,7 +817,7 @@ def patch_hardcoded_frontend_strings(app: Path, lang_code: str) -> None:
             pool = ProcessPoolExecutor(
                 max_workers=workers,
                 initializer=_init_patch_worker,
-                initargs=(replacement_items,),
+                initargs=(replacement_items, translated_message_ids),
             )
             results = pool.map(_patch_frontend_file, (str(p) for p in by_size), chunksize=1)
         except Exception as exc:
@@ -485,7 +836,7 @@ def patch_hardcoded_frontend_strings(app: Path, lang_code: str) -> None:
         finally:
             pool.shutdown()
     else:
-        _init_patch_worker(replacement_items)
+        _init_patch_worker(replacement_items, translated_message_ids)
         for index, path in enumerate(js_files, start=1):
             file_patched, count = _patch_frontend_file(str(path))
             patched_files += int(file_patched)
@@ -496,6 +847,299 @@ def patch_hardcoded_frontend_strings(app: Path, lang_code: str) -> None:
         "Patched hardcoded frontend strings: "
         f"{patched_strings} replacements in {patched_files} files ({elapsed_since(start)})"
     )
+    patch_frontend_runtime(assets_dir, lang_code, install_dynamic=install_dynamic)
+
+
+DYNAMIC_UI_SCRIPT = r"""
+;(function(){
+if(typeof document==="undefined"||!document.documentElement)return;
+var g=globalThis;
+if(g.__claudeZhDynamicLayer)return;
+g.__claudeZhDynamicLayer=1;
+var L=__CLAUDE_ZH_WINDOW_LABEL__;
+var M=__CLAUDE_ZH_DYNAMIC_MESSAGES__;
+var R={},K;
+for(K in M)if(Object.prototype.hasOwnProperty.call(M,K))R[M[K]]=K;
+var EN=/(\d+(?:\.\d+)?\s*[KMG])\s+context window/i;
+var ZH=/(\d+(?:\.\d+)?\s*[KMG])\s+(?:上下文窗口|上下文視窗)/;
+var ML={};
+var initialZh=null;
+function isClaudeId(id){
+  return /^claude-/i.test(id)||/^(?:honly-)?[a-z]+-v\d+/i.test(id);
+}
+function collectModelLabels(state){
+  var b=state&&state.bootstrapBundle,cfg=b&&b.modelSelectorConfig;
+  if(!Array.isArray(cfg))return false;
+  var base={},i,j,models,m,id,name;
+  for(i=0;i<cfg.length;i++){
+    models=cfg[i]&&cfg[i].models;
+    if(!Array.isArray(models))continue;
+    for(j=0;j<models.length;j++){
+      m=models[j];
+      if(!m||typeof m.id!=="string"||typeof m.name!=="string")continue;
+      id=m.id.replace(/\[1m\]$/i,"");
+      name=m.name.trim();
+      if(!id||!name||name===id||isClaudeId(id))continue;
+      if(!has(base,id))base[id]=name;
+    }
+  }
+  var next={},k,nk;
+  for(k in base)if(has(base,k)){
+    next[k]=base[k];
+    nk=k+"[1m]";
+    next[nk]=/1M$/.test(base[k])?base[k]:base[k]+" 1M";
+  }
+  ML=next;
+  return true;
+}
+var mlBound=false;
+function initModelLabels(){
+  if(mlBound)return;
+  try{
+    var api=g["claude.settings"]&&g["claude.settings"].Custom3pSetup;
+    var store=api&&api.bootstrapStateStore;
+    if(!store)return;
+    mlBound=true;
+    var onUpdate=function(state){if(collectModelLabels(state)&&typeof rescan==="function")rescan()};
+    if(store.onStateChange)try{store.onStateChange(onUpdate)}catch(e){}
+    var hadSync=false;
+    if(store.getStateSync)try{hadSync=collectModelLabels(store.getStateSync())}catch(e){}
+    if(store.getState&&store.getState().then)store.getState().then(function(s){
+      if(collectModelLabels(s)&&!hadSync&&typeof rescan==="function")rescan();
+    },function(){});
+  }catch(e){}
+}
+function isZh(){
+  try{var s=localStorage.getItem("spa:locale");if(s)return /^zh/i.test(s)}catch(e){}
+  var l=document.documentElement.lang;
+  if(l)return /^zh/i.test(l);
+  return initialZh===true;
+}
+function norm(t){return t.replace(/[\u2018\u2019]/g,"'").replace(/\u00a0/g," ")}
+function has(o,k){return Object.prototype.hasOwnProperty.call(o,k)}
+function skip(el){
+  if(!el)return false;
+  if(el.isContentEditable)return true;
+  if(!el.closest)return false;
+  return !!el.closest('textarea,input,script,style,noscript,pre,code,[data-testid*="message"],[data-testid*="conversation"]');
+}
+function one(n){
+  if(!n||n.nodeType!==3||!n.nodeValue)return;
+  var s=n.nodeValue,t=s.trim();
+  if(!t)return;
+  var r;
+  if(has(ML,t)){r=ML[t];}
+  else if(isZh()){
+    if(t.toLowerCase().indexOf("context window")>=0&&EN.test(t)){r=t.replace(EN,"$1 "+L);}
+    else{var k=norm(t);if(has(M,k))r=M[k];}
+  }else{
+    if((t.indexOf("上下文窗口")>=0||t.indexOf("上下文視窗")>=0)&&ZH.test(t)){r=t.replace(ZH,"$1 context window");}
+    else if(has(R,t)){r=R[t];}
+  }
+  if(r===undefined||r===t)return;
+  var i=s.indexOf(t);
+  if(i>=0)n.nodeValue=s.slice(0,i)+r+s.slice(i+t.length);
+}
+function walk(root){
+  if(!root)return;
+  if(root.nodeType===3){if(!skip(root.parentElement))one(root);return}
+  if(root.nodeType!==1||skip(root))return;
+  var w=document.createTreeWalker(root,NodeFilter.SHOW_TEXT,null,false),n;
+  while((n=w.nextNode())){if(!skip(n.parentElement))one(n)}
+}
+function rescan(){walk(document.body||document.documentElement)}
+new MutationObserver(function(ms){
+  for(var i=0;i<ms.length;i++){
+    var m=ms[i];
+    if(m.type==="characterData"){if(!skip(m.target.parentElement))one(m.target)}
+    else{for(var j=0;j<m.addedNodes.length;j++){var n=m.addedNodes[j];if(n.nodeType===1||n.nodeType===3)walk(n)}}
+  }
+}).observe(document.documentElement,{subtree:true,childList:true,characterData:true});
+new MutationObserver(rescan).observe(document.documentElement,{attributes:true,attributeFilter:["lang"]});
+window.addEventListener("storage",function(e){if(!e.key||e.key==="spa:locale")rescan()});
+var api=g["claude.hybrid"]&&g["claude.hybrid"].DesktopIntl;
+function boot(){initModelLabels();rescan()}
+if(api&&api.getInitialLocale){
+  try{api.getInitialLocale().then(function(r){
+    var l=r&&(r.locale||r.language);
+    if(l)initialZh=/^zh/i.test(String(l));
+    boot();
+  },boot)}catch(e){boot()}
+}else boot();
+})();
+"""
+
+DYNAMIC_UI_MARKER = "g.__claudeZhDynamicLayer=1"
+DYNAMIC_WINDOW_LABELS = {
+    "zh-CN": "上下文窗口",
+    "zh-TW": "上下文視窗",
+    "zh-HK": "上下文視窗",
+}
+
+
+def dynamic_messages(lang_code: str, resources: Path | None = None) -> dict[str, str]:
+    """运行时下发、无法静态替换的固定文案（如 CLI 通知正文）的三地映射。"""
+    catalog = load_json((resources or RESOURCES) / "frontend-runtime-zh.json")
+    messages = catalog.get(lang_code, {}).get("dynamicMessages", {})
+    if not isinstance(messages, dict) or not all(
+        isinstance(key, str) and key and isinstance(value, str) and value
+        for key, value in messages.items()
+    ):
+        raise SystemExit(f"运行时动态文案词表格式不受支持: {lang_code}")
+    return messages
+
+
+def build_dynamic_payload(lang_code: str, resources: Path | None = None) -> str:
+    label = DYNAMIC_WINDOW_LABELS.get(lang_code)
+    if label is None:
+        return ""
+    encode = lambda value: json.dumps(value, ensure_ascii=False).replace(  # noqa: E731
+        "\u2028", "\\u2028"
+    ).replace("\u2029", "\\u2029")
+    return DYNAMIC_UI_SCRIPT.replace(
+        "__CLAUDE_ZH_WINDOW_LABEL__", json.dumps(label, ensure_ascii=False)
+    ).replace(
+        "__CLAUDE_ZH_DYNAMIC_MESSAGES__", encode(dynamic_messages(lang_code, resources))
+    )
+
+
+def install_dynamic_ui_layer_in_assets(
+    assets_dir: Path, lang_code: str, resources: Path | None = None
+) -> tuple[str, str, int]:
+    """向前端 shared-0 chunk 注入运行时动态补译层。
+
+    与 Linux/Windows 使用同一载荷；返回 (状态, chunk 名, 运行时文案条数)，
+    状态为 injected / already / missing / unsupported。
+    """
+    label = DYNAMIC_WINDOW_LABELS.get(lang_code)
+    if label is None:
+        return ("unsupported", "", 0)
+    messages = dynamic_messages(lang_code, resources)
+    count = len(messages)
+    candidates = sorted(assets_dir.glob("shared-0-*.js"))
+    if not candidates:
+        return ("missing", "", count)
+    path = candidates[0]
+    text = path.read_text(encoding="utf-8")
+    if DYNAMIC_UI_MARKER in text:
+        return ("already", path.name, count)
+    payload = build_dynamic_payload(lang_code, resources)
+    path.write_text(text.rstrip() + "\n" + payload, encoding="utf-8")
+    return ("injected", path.name, count)
+
+
+FRONTEND_RUNTIME_FILE = "claude-zh-runtime.js"
+FRONTEND_RUNTIME_MARKER = "// Claude Desktop localization runtime"
+FRONTEND_RUNTIME_IMPORT = f'from "./{FRONTEND_RUNTIME_FILE}"'
+
+
+def compile_frontend_locale_pattern(pattern: str) -> re.Pattern[str]:
+    """Read the capture names and backreferences shared with the Windows patcher."""
+    pattern = pattern.replace("<id>", r"[$A-Za-z_][$0-9A-Za-z_]*")
+    pattern = re.sub(r"\(\?<([A-Za-z]\w*)>", r"(?P<\1>", pattern)
+    pattern = re.sub(r"\\k<([A-Za-z]\w*)>", r"(?P=\1)", pattern)
+    return re.compile(pattern, re.ASCII)
+
+
+def frontend_locale_hooks(bundles: dict[str, str], specs: list[dict]) -> list[tuple[str, str, str]]:
+    # The main window and isolated frame use different Intl contexts.
+    hooks = []
+    for spec in specs:
+        regex = compile_frontend_locale_pattern(spec["pattern"])
+        candidates = []
+        for name, text in bundles.items():
+            if spec["anchor"] not in text:
+                continue
+            hits = list(regex.finditer(text))
+            if len(hits) != 1:
+                continue
+            symbol = hits[0]["hook"]
+            exports = ",".join(re.findall(r"\bexport\s*\{([^{}]+)\}", text))
+            exported = re.findall(r"(?:^|,)\s*" + re.escape(symbol) + r"(?:\s+as\s+([\w$]+))?\s*(?=,|$)", exports)
+            if len(exported) == 1:
+                candidates.append((name, exported[0] or symbol, spec["locale"]))
+        if len(candidates) == 1:
+            hooks.append(candidates[0])
+    return hooks
+
+
+def frontend_locale_overlays(bundles: dict[str, str], profile: dict, lang_code: str) -> dict[str, str]:
+    runtime_template = (ROOT / "scripts" / "frontend-locale-runtime.js").read_text(encoding="utf-8")
+    texts = load_json(RESOURCES / "frontend-runtime-zh.json")[lang_code]
+    aliases = [lang_code.lower(), "zh-hant" if lang_code != "zh-CN" else "zh-hans"]
+    if lang_code == "zh-CN":
+        aliases.append("zh")
+    runtime = runtime_template.replace("__CLAUDE_ZH_TEXT__", json.dumps({**texts, "aliases": aliases}))
+    if FRONTEND_RUNTIME_FILE in bundles and not bundles[FRONTEND_RUNTIME_FILE].startswith(FRONTEND_RUNTIME_MARKER):
+        log(f"Dynamic frontend localization skipped: {FRONTEND_RUNTIME_FILE} already exists")
+        return {}
+
+    hooks = frontend_locale_hooks(bundles, profile["hooks"])
+    rules = [(rule, compile_frontend_locale_pattern(rule["pattern"])) for rule in profile["rules"]]
+    exported_helpers = re.findall(r"^export function (\w+)\(", runtime_template, re.MULTILINE)
+    overlays = {}
+    for name, original in bundles.items():
+        if name == FRONTEND_RUNTIME_FILE or FRONTEND_RUNTIME_IMPORT in original or is_release_notes_bundle(original):
+            continue
+        imports = set(re.findall(r'''\}\s*from\s*["']\./([\w.-]+\.js)["']''', original))
+        hook = next((entry for entry in hooks if entry[0] in imports), None)
+        text = original
+        replacements = []
+        needs_hook = False
+        for rule, regex in rules:
+            if rule["anchor"] not in text or (rule["hook"] and hook is None):
+                continue
+            hits = list(regex.finditer(text))
+            if len(hits) != 1:
+                continue
+            match = hits[0]
+            replacement = re.sub(r"@@(\w+)@@", lambda token: match[token[1]], rule["replacement"])
+            text = text[:match.start()] + replacement + text[match.end():]
+            replacements.append(rule["replacement"])
+            needs_hook |= rule["hook"]
+        if not replacements:
+            continue
+        prelude = ""
+        if needs_hook:
+            module, symbol, locale = hook
+            prelude += f'import {{{symbol} as claudeZhUpstreamLocale}} from "./{module}";\n'
+            prelude += (
+                f"function claudeZhReadLocale(){{return claudeZhUpstreamLocale(){locale}"
+                "??globalThis.document?.documentElement.lang;}\n"
+            )
+        if any("claudeZhGatewayLabel" in r for r in replacements):
+            prelude += 'function claudeZhGatewayLabel(){return claudeZhProviderName(claudeZhReadLocale(),"gateway");}\n'
+        used = prelude + "".join(replacements)
+        helpers = ",".join(helper for helper in exported_helpers if helper + "(" in used)
+        overlays[name] = f'import {{{helpers}}} {FRONTEND_RUNTIME_IMPORT};\n' + prelude + text
+
+    if (overlays or any(FRONTEND_RUNTIME_IMPORT in text for text in bundles.values())) and bundles.get(FRONTEND_RUNTIME_FILE) != runtime:
+        overlays[FRONTEND_RUNTIME_FILE] = runtime
+    return overlays
+
+
+def patch_frontend_runtime(assets_dir: Path, lang_code: str, install_dynamic: bool = True) -> None:
+    profile = load_json(ROOT / "scripts" / "frontend-locale-patches.json")
+    anchors = tuple(spec["anchor"] for spec in profile["hooks"] + profile["rules"]) + (FRONTEND_RUNTIME_IMPORT,)
+    bundles = {}
+    for path in assets_dir.glob("*.js"):
+        text = path.read_text(encoding="utf-8")
+        if path.name == FRONTEND_RUNTIME_FILE or any(anchor in text for anchor in anchors):
+            bundles[path.name] = text
+    overlays = frontend_locale_overlays(bundles, profile, resource_language_code(lang_code))
+    for name, text in overlays.items():
+        (assets_dir / name).write_text(text, encoding="utf-8")
+    log(f"Dynamic frontend localization: {len(overlays)} JS files updated")
+    if not install_dynamic:
+        return
+    status, chunk, count = install_dynamic_ui_layer_in_assets(assets_dir, lang_code)
+    if status == "injected":
+        log(
+            f"Injected runtime dynamic localization layer: {chunk} "
+            f"({count} runtime messages)"
+        )
+    elif status == "already":
+        log(f"Runtime dynamic localization layer already installed: {chunk}")
 
 
 def load_slash_command_gloss_config(lang_code: str) -> tuple[dict[str, Any], dict[str, str]]:
@@ -667,8 +1311,7 @@ def asar_header_hash(header_string: str) -> str:
     return hashlib.sha256(header_string.encode("utf-8")).hexdigest()
 
 
-def _asar_integrity(path: Path) -> dict[str, Any]:
-    data = path.read_bytes()
+def asar_content_integrity(data: bytes) -> dict[str, Any]:
     blocks = [
         hashlib.sha256(data[offset : offset + ASAR_INTEGRITY_BLOCK_SIZE]).hexdigest()
         for offset in range(0, len(data), ASAR_INTEGRITY_BLOCK_SIZE)
@@ -723,6 +1366,16 @@ def extract_asar(asar_path: Path, destination: Path, unpacked: set[str] | None =
         target.write_bytes(data[data_start + offset : data_start + offset + size])
 
 
+def encode_asar_header(header: dict[str, Any]) -> bytes:
+    header_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    payload_size = align4(4 + len(header_bytes))
+    return (
+        struct.pack("<IIII", 4, 4 + payload_size, payload_size, len(header_bytes))
+        + header_bytes
+        + b"\x00" * (payload_size - 4 - len(header_bytes))
+    )
+
+
 def build_asar(source_dir: Path, destination: Path, unpacked: set[str] | None = None) -> None:
     """Pack *source_dir* into an Electron-compatible ASAR archive."""
     unpacked = unpacked or set()
@@ -750,31 +1403,19 @@ def build_asar(source_dir: Path, destination: Path, unpacked: set[str] | None = 
     offset = 0
     for path, relative, entry in file_entries:
         entry["offset"] = str(offset)
-        entry["integrity"] = _asar_integrity(path)
+        entry["integrity"] = asar_content_integrity(path.read_bytes())
         if relative in unpacked:
             # unpacked 文件不写入归档数据区，Electron 从同名 .unpacked 目录读取。
             entry["unpacked"] = True
             continue
         offset += int(entry["size"])
 
-    header_string = json.dumps(header, separators=(",", ":"), ensure_ascii=False)
-    header_bytes = header_string.encode("utf-8")
-    payload_size = align4(4 + len(header_bytes))
-    header_size = 4 + payload_size
-    prefix = struct.pack("<II", 4, header_size)
-    payload = (
-        struct.pack("<II", payload_size, len(header_bytes))
-        + header_bytes
-        + b"\x00" * (payload_size - 4 - len(header_bytes))
-    )
-
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(destination.name + ".tmp")
     unpacked_root = Path(str(destination) + ".unpacked")
     try:
         with temporary.open("wb") as output:
-            output.write(prefix)
-            output.write(payload)
+            output.write(encode_asar_header(header))
             for path, relative, _entry in file_entries:
                 if relative in unpacked:
                     continue
@@ -813,7 +1454,13 @@ def prepare_frontend_target(app: Path) -> dict[str, Any]:
     directory = app / FRONTEND_DIR_REL
     if mode == "asar":
         if directory.exists():
-            raise SystemExit(f"前端目录与 ASAR 同时存在，无法安全判定布局: {directory}")
+            # Claude 4.16336 起同时保留 ion-dist.asar 与一个只含占位页的 ion-dist 目录
+            # （占位页提示旧版本已被覆盖，当前版本不会加载）。目录内没有 JS 时按占位页
+            # 处理，删除后继续使用 ASAR 布局。
+            if any(directory.rglob("*.js")):
+                raise SystemExit(f"前端目录与 ASAR 同时存在，无法安全判定布局: {directory}")
+            shutil.rmtree(directory)
+            print(f"Removed placeholder frontend directory: {directory}")
         unpacked: set[str] = set()
         extract_asar(asar, directory, unpacked)
         print(f"Extracted ion-dist.asar for patching ({len(unpacked)} unpacked file(s))")
@@ -838,7 +1485,11 @@ def finalize_frontend_target(app: Path, target: dict[str, Any]) -> None:
         data = temporary.read_bytes()
         _header_size, _header_string, header = read_asar_header(data, temporary)
         paths = {relative for relative, _entry in walk_asar_entries(header)}
-        has_i18n = "i18n/en-US.json" in paths
+        # Claude Desktop 19.56994+ 不再随包附带 i18n/en-US.json（英文即源文案，
+        # 包内只发布已翻译语种的词表），只要存在任意一份 i18n 词表即可确认是前端包。
+        has_i18n = any(
+            path.startswith("i18n/") and path.endswith(".json") for path in paths
+        )
         has_bundle = any(re.search(r"(^|/)assets/(?:[^/]+/)?index-[^/]+\.js$", path) for path in paths)
         if not (has_i18n and has_bundle):
             raise SystemExit("重新打包后的 ion-dist.asar 未通过结构校验。")
@@ -1024,65 +1675,191 @@ def update_electron_asar_integrity(app: Path, key: str, asar_path: Path) -> bool
 
 
 
-def merge_frontend_locale(app: Path, lang_code: str) -> tuple[int, int, int]:
+def merge_frontend_locale(
+    app: Path, lang_code: str, runtime_locale: str | None = None
+) -> tuple[int, int, int]:
+    target_locale = runtime_locale or lang_code
     config = get_language_config(lang_code)
     source = app / FRONTEND_I18N_REL / "en-US.json"
-    target = app / FRONTEND_I18N_REL / f"{lang_code}.json"
-    require_file(source)
+    target = app / FRONTEND_I18N_REL / f"{target_locale}.json"
     require_file(config["frontend_translation"])
 
-    en = load_json(source)
     zh_pack = load_json(config["frontend_translation"])
-    if not isinstance(en, dict) or not isinstance(zh_pack, dict):
+    if not isinstance(zh_pack, dict):
         raise SystemExit("Unsupported frontend i18n JSON shape.")
 
-    merged: dict[str, Any] = {}
-    translated = 0
-    fallback = 0
-    for key, value in en.items():
-        if key in zh_pack:
-            merged[key] = zh_pack[key]
-            if zh_pack[key] != value:
-                translated += 1
-        else:
-            merged[key] = value
-            fallback += 1
+    if source.is_file():
+        en = load_json(source)
+        if not isinstance(en, dict):
+            raise SystemExit("Unsupported frontend i18n JSON shape.")
+        merged: dict[str, Any] = {}
+        translated = 0
+        fallback = 0
+        for key, value in en.items():
+            if key in zh_pack:
+                merged[key] = zh_pack[key]
+                if zh_pack[key] != value:
+                    translated += 1
+            else:
+                merged[key] = value
+                fallback += 1
+        extra = len(set(zh_pack) - set(en))
+    else:
+        # Claude Desktop 19.56994+ 不再随包附带 i18n/en-US.json：英文就是源码文案，
+        # 包内只发布已翻译语种的词表。此时直接把项目词表作为目标语种词表写入。
+        merged = {
+            key: value for key, value in zh_pack.items() if isinstance(value, str) and value.strip()
+        }
+        translated = len(merged)
+        fallback = 0
+        extra = 0
+
+    # 部分消息只以 defaultMessage 出现在 JS bundle 中，en-US 词表里没有对应 id。
+    # 它们无法通过上面的按键合并进入词表，需要在合并后单独注入当前语言词表。
+    js_only_path = RESOURCES / f"frontend-js-{resource_language_code(lang_code)}.json"
+    js_only = load_json(js_only_path) if js_only_path.exists() else {}
+    js_added = 0
+    if isinstance(js_only, dict):
+        for key, value in js_only.items():
+            if isinstance(value, str) and value.strip():
+                merged[key] = value
+                js_added += 1
+    if js_added:
+        print(f"Injected {js_added} JS-only frontend messages into {target_locale}")
 
     save_json(target, merged)
-    extra = len(set(zh_pack) - set(en))
-    print(f"Installed frontend {lang_code}: {translated} translated, {fallback} fallback, {extra} extra old keys ignored")
+    print(f"Installed frontend {target_locale}: {translated} translated, {fallback} fallback, {extra} extra old keys ignored")
     return translated, fallback, extra
 
 
-def install_desktop_locale(app: Path, lang_code: str) -> None:
+def install_desktop_locale(
+    app: Path, lang_code: str, runtime_locale: str | None = None
+) -> None:
+    target_locale = runtime_locale or lang_code
     config = get_language_config(lang_code)
     resources_dir = app / DESKTOP_RESOURCES_REL
     require_file(config["desktop_translation"])
     require_file(config["localizable_strings"])
 
-    shutil.copy2(config["desktop_translation"], resources_dir / f"{lang_code}.json")
+    desktop_target = resources_dir / f"{target_locale}.json"
+    shutil.copy2(config["desktop_translation"], desktop_target)
+    # 独立窗口（如第三方推理配置）由前端 chunk 渲染，但文案取自壳层词表；
+    # 这些条目沿用前端消息 id，壳层 en-US 词表里没有对应键，这里直接并入桌面词库。
+    extra_path = RESOURCES / f"desktop-extra-{resource_language_code(lang_code)}.json"
+    if extra_path.exists():
+        merged = load_json(desktop_target)
+        extra = load_json(extra_path)
+        additions = {
+            key: value
+            for key, value in extra.items()
+            if not merged.get(key) and isinstance(value, str) and value.strip()
+        }
+        if additions:
+            merged.update(additions)
+            save_json(desktop_target, merged)
+            print(f"Injected {len(additions)} window strings into desktop shell {target_locale}")
     for folder in [f"{lang_code}.lproj", f"{lang_code.replace('-', '_')}.lproj"]:
         out_dir = resources_dir / folder
         out_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(config["localizable_strings"], out_dir / "Localizable.strings")
-    print(f"Installed desktop shell {lang_code} resources")
+    print(f"Installed desktop shell {target_locale} resources")
 
 
-def install_statsig_locale(app: Path, lang_code: str) -> None:
+def patch_desktop_shell_asar(app: Path, lang_code: str, runtime_locale: str) -> bool:
+    """Supplement app.asar's native zh-Hans/zh-Hant shell catalog when present."""
+    app_asar = app / APP_ASAR_REL
+    if not app_asar.is_file():
+        return False
+    data = app_asar.read_bytes()
+    header_size, _header_string, header = read_asar_header(data, app_asar)
+    base_entry = "resources/i18n/en-US.json"
+    locale_entry = f"resources/i18n/{runtime_locale}.json"
+    base_content = read_asar_entry(data, header_size, header, base_entry)
+    locale_content = read_asar_entry(data, header_size, header, locale_entry)
+    if base_content is None or locale_content is None:
+        return False
+
+    base = json.loads(base_content)
+    native = json.loads(locale_content)
+    resource_code = resource_language_code(lang_code)
+    overlay_path = RESOURCES / f"desktop-{resource_code}.json"
+    overlay = load_json(overlay_path) if overlay_path.exists() else {}
+    extra_path = RESOURCES / f"desktop-extra-{resource_code}.json"
+    extra = load_json(extra_path) if extra_path.exists() else {}
+    if not all(isinstance(catalog, dict) for catalog in (base, native, overlay, extra)):
+        raise SystemExit(f"Unsupported desktop shell catalog JSON shape in {app_asar}")
+
+    def needs_overlay(catalog: dict, key: str, value: object, base_value: object) -> bool:
+        if not isinstance(value, str) or not value.strip() or value == base_value:
+            return False
+        current = catalog.get(key)
+        if not current:
+            return True
+        # 新版官方语言包会把部分条目保留为与 en-US 相同的英文占位值，
+        # 这类占位不能挡住项目 overlay 的中文译文；真实官方中文仍保留。
+        return base_value is not None and current == base_value
+
+    additions = {
+        key: value
+        for key, value in overlay.items()
+        if key in base and needs_overlay(native, key, value, base[key])
+    }
+    extras = {
+        key: value
+        for key, value in extra.items()
+        if needs_overlay(native, key, value, base.get(key))
+    }
+    if not additions and not extras:
+        print(f"Desktop shell app.asar {runtime_locale} catalog already complete")
+        return False
+
+    content = json.dumps(native | additions | extras, ensure_ascii=False, indent=2).encode("utf-8")
+    payload_start = 8 + header_size
+    entry = asar_entry(header, locale_entry)
+    assert entry is not None
+    entry.update(
+        size=len(content),
+        offset=str(len(data) - payload_start),
+        integrity=asar_content_integrity(content),
+    )
+    temporary = app_asar.with_name(app_asar.name + ".zh-cn-new")
+    try:
+        with temporary.open("wb") as output:
+            output.write(encode_asar_header(header))
+            output.write(memoryview(data)[payload_start:])
+            output.write(content)
+        os.replace(temporary, app_asar)
+    finally:
+        temporary.unlink(missing_ok=True)
+    update_electron_asar_integrity(app, "Resources/app.asar", app_asar)
+    print(
+        f"Patched desktop shell app.asar {runtime_locale}: "
+        f"+{len(additions)} shell, +{len(extras)} window strings"
+    )
+    return True
+
+
+def install_statsig_locale(
+    app: Path, lang_code: str, runtime_locale: str | None = None
+) -> None:
+    target_locale = runtime_locale or lang_code
     config = get_language_config(lang_code)
     statsig_dir = app / FRONTEND_I18N_REL / "statsig"
     if not statsig_dir.exists():
         return
-    target = statsig_dir / f"{lang_code}.json"
+    target = statsig_dir / f"{target_locale}.json"
     bundled = config["statsig_translation"]
     if bundled.exists():
         shutil.copy2(bundled, target)
     elif (statsig_dir / "en-US.json").exists():
         shutil.copy2(statsig_dir / "en-US.json", target)
-    print(f"Installed statsig {lang_code} resource")
+    print(f"Installed statsig {target_locale} resource")
 
 
-def install_dynamic_locale(app: Path, lang_code: str) -> None:
+def install_dynamic_locale(
+    app: Path, lang_code: str, runtime_locale: str | None = None
+) -> None:
+    target_locale = runtime_locale or lang_code
     dynamic_dir = app / FRONTEND_I18N_REL / "dynamic"
     source = dynamic_dir / "en-US.json"
     if not source.exists():
@@ -1091,9 +1868,9 @@ def install_dynamic_locale(app: Path, lang_code: str) -> None:
     # 2.9939.2 起 dynamic catalog 与主语言包一起强制加载（fetch 非 2xx 直接抛错），
     # 缺失会让整个 zh 语言包加载失败并回退英文。有随包中文 dynamic 词表时优先使用，
     # 否则按官方 en-US 原文兜底，保证加载不失败。
-    localized = RESOURCES / f"dynamic-{lang_code}.json"
-    shutil.copy2(localized if localized.exists() else source, dynamic_dir / f"{lang_code}.json")
-    print(f"Installed frontend dynamic {lang_code} resource")
+    localized = RESOURCES / f"dynamic-{resource_language_code(lang_code)}.json"
+    shutil.copy2(localized if localized.exists() else source, dynamic_dir / f"{target_locale}.json")
+    print(f"Installed frontend dynamic {target_locale} resource")
 
 
 def app_bundle_identifier(app: Path) -> str | None:
@@ -1108,6 +1885,94 @@ def app_bundle_identifier(app: Path) -> str | None:
         return None
 
 
+ADHOC_RESTRICTED_ENTITLEMENT_KEYS = frozenset(
+    {
+        "application-identifier",
+        "aps-environment",
+        "beta-reports-active",
+        "com.apple.application-identifier",
+        "inter-app-audio",
+        "keychain-access-groups",
+    }
+)
+ADHOC_RESTRICTED_ENTITLEMENT_PREFIXES = ("com.apple.developer.", "com.apple.private.")
+
+
+def load_provisioning_profile_entitlement_keys(app: Path) -> frozenset[str]:
+    """Return entitlement keys declared in *app*'s embedded provisioning profile."""
+    profile_path = app / "Contents/embedded.provisionprofile"
+    if not profile_path.is_file():
+        return frozenset()
+
+    data: Any = None
+    try:
+        raw = profile_path.read_bytes()
+        start = raw.find(b"<?xml")
+        if start == -1:
+            start = raw.find(b"<plist")
+        end = raw.find(b"</plist>", start) if start != -1 else -1
+        if start != -1 and end != -1:
+            data = plistlib.loads(raw[start : end + len(b"</plist>")])
+    except Exception:
+        data = None
+
+    if not isinstance(data, dict):
+        result = subprocess.run(
+            ["security", "cms", "-D", "-i", str(profile_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            try:
+                data = plistlib.loads(result.stdout)
+            except Exception:
+                data = None
+
+    if not isinstance(data, dict):
+        return frozenset()
+    entitlements = data.get("Entitlements")
+    if not isinstance(entitlements, dict):
+        return frozenset()
+    return frozenset(k for k in entitlements if isinstance(k, str))
+
+
+def find_restricted_entitlement_keys(
+    entitlements: dict[str, Any],
+    extra_restricted_keys: set[str] | frozenset[str] = frozenset(),
+) -> list[str]:
+    """Return sorted entitlement keys incompatible with local ad-hoc signing."""
+    return sorted(
+        k
+        for k in entitlements
+        if k in ADHOC_RESTRICTED_ENTITLEMENT_KEYS
+        or k in extra_restricted_keys
+        or k.startswith(ADHOC_RESTRICTED_ENTITLEMENT_PREFIXES)
+    )
+
+
+def sanitize_entitlements_for_adhoc(
+    entitlements: dict[str, Any],
+    *,
+    force_get_task_allow: bool = False,
+    extra_restricted_keys: set[str] | frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """Strip provisioning-bound restricted entitlements for ad-hoc re-signing."""
+    cleaned = dict(entitlements)
+    if cleaned or force_get_task_allow:
+        for key in find_restricted_entitlement_keys(cleaned, extra_restricted_keys):
+            cleaned.pop(key, None)
+        # Ad-hoc signatures do not have a real Team ID. Under hardened runtime,
+        # Electron's main process otherwise fails library validation when it loads
+        # bundled frameworks, even when the whole bundle is signed consistently.
+        cleaned["com.apple.security.cs.disable-library-validation"] = True
+        if force_get_task_allow:
+            # Required for Frida/task_for_pid against this process under SIP.
+            cleaned["com.apple.security.get-task-allow"] = True
+            cleaned.setdefault("com.apple.security.cs.allow-jit", True)
+    return cleaned
+
+
 def sign_path(
     path: Path,
     entitlements_dir: Path,
@@ -1115,22 +1980,16 @@ def sign_path(
     hardened_runtime: bool = True,
     force_get_task_allow: bool = False,
     designated_requirement: str | None = None,
+    restricted_entitlement_keys: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     entitlements = load_entitlements(path)
     if entitlements is None:
         entitlements = {}
-    if entitlements or force_get_task_allow:
-        entitlements.pop("com.apple.application-identifier", None)
-        entitlements.pop("com.apple.developer.team-identifier", None)
-        entitlements.pop("keychain-access-groups", None)
-        # Ad-hoc signatures do not have a real Team ID. Under hardened runtime,
-        # Electron's main process otherwise fails library validation when it loads
-        # bundled frameworks, even when the whole bundle is signed consistently.
-        entitlements["com.apple.security.cs.disable-library-validation"] = True
-        if force_get_task_allow:
-            # Required for Frida/task_for_pid against this process under SIP.
-            entitlements["com.apple.security.get-task-allow"] = True
-            entitlements.setdefault("com.apple.security.cs.allow-jit", True)
+    entitlements = sanitize_entitlements_for_adhoc(
+        entitlements,
+        force_get_task_allow=force_get_task_allow,
+        extra_restricted_keys=restricted_entitlement_keys,
+    )
 
     cmd = [
         "codesign",
@@ -1184,32 +2043,41 @@ def resign_app(app: Path) -> None:
     start = time.perf_counter()
     log("Re-signing patched app with local ad-hoc signature, preserving entitlements")
     entitlements_dir = Path(tempfile.mkdtemp(prefix="claude-zh-cn-entitlements."))
+    restricted_keys = load_provisioning_profile_entitlement_keys(app)
     file_targets, bundle_targets = _collect_sign_targets(app)
 
-    # Sign nested Mach-O files first, then their containing bundles, then the outer app.
-    log(f"  signing {len(file_targets)} executable files and {len(bundle_targets) + 1} bundles")
-    sorted_file_targets = sorted(file_targets, key=lambda p: len(p.parts), reverse=True)
-    for index, path in enumerate(sorted_file_targets, start=1):
-        sign_path(path, entitlements_dir)
-        if index % 25 == 0 or index == len(sorted_file_targets):
-            log(f"  signed {index}/{len(sorted_file_targets)} executable files ({elapsed_since(start)})")
-    sorted_bundle_targets = sorted(bundle_targets, key=lambda p: len(p.parts), reverse=True)
-    for index, path in enumerate(sorted_bundle_targets, start=1):
-        sign_path(path, entitlements_dir)
-        if index % 10 == 0 or index == len(sorted_bundle_targets):
-            log(f"  signed {index}/{len(sorted_bundle_targets)} nested bundles ({elapsed_since(start)})")
-    # ShipIt validates downloaded updates against the installed app's designated
-    # requirement. The ad-hoc default DR is a cdhash pin that no official update
-    # can satisfy, which is why patched apps silently never install updates.
-    # An identifier-only DR is satisfied by any official Claude release, so
-    # auto-update keeps working (the update replaces the patch with the
-    # official app; re-run the patch afterwards).
-    bundle_id = app_bundle_identifier(app)
-    if bundle_id:
-        sign_path(app, entitlements_dir, designated_requirement=f'identifier "{bundle_id}"')
-    else:
-        log("  warning: CFBundleIdentifier not found; keeping default ad-hoc DR (auto-update will not install)")
-        sign_path(app, entitlements_dir)
+    try:
+        # Sign nested Mach-O files first, then their containing bundles, then the outer app.
+        log(f"  signing {len(file_targets)} executable files and {len(bundle_targets) + 1} bundles")
+        sorted_file_targets = sorted(file_targets, key=lambda p: len(p.parts), reverse=True)
+        for index, path in enumerate(sorted_file_targets, start=1):
+            sign_path(path, entitlements_dir, restricted_entitlement_keys=restricted_keys)
+            if index % 25 == 0 or index == len(sorted_file_targets):
+                log(f"  signed {index}/{len(sorted_file_targets)} executable files ({elapsed_since(start)})")
+        sorted_bundle_targets = sorted(bundle_targets, key=lambda p: len(p.parts), reverse=True)
+        for index, path in enumerate(sorted_bundle_targets, start=1):
+            sign_path(path, entitlements_dir, restricted_entitlement_keys=restricted_keys)
+            if index % 10 == 0 or index == len(sorted_bundle_targets):
+                log(f"  signed {index}/{len(sorted_bundle_targets)} nested bundles ({elapsed_since(start)})")
+        # ShipIt validates downloaded updates against the installed app's designated
+        # requirement. The ad-hoc default DR is a cdhash pin that no official update
+        # can satisfy, which is why patched apps silently never install updates.
+        # An identifier-only DR is satisfied by any official Claude release, so
+        # auto-update keeps working (the update replaces the patch with the
+        # official app; re-run the patch afterwards).
+        bundle_id = app_bundle_identifier(app)
+        if bundle_id:
+            sign_path(
+                app,
+                entitlements_dir,
+                designated_requirement=f'identifier "{bundle_id}"',
+                restricted_entitlement_keys=restricted_keys,
+            )
+        else:
+            log("  warning: CFBundleIdentifier not found; keeping default ad-hoc DR (auto-update will not install)")
+            sign_path(app, entitlements_dir, restricted_entitlement_keys=restricted_keys)
+    finally:
+        shutil.rmtree(entitlements_dir, ignore_errors=True)
     log(f"Re-signed patched app in {elapsed_since(start)}")
 
 
@@ -1247,6 +2115,16 @@ def clear_quarantine(app: Path) -> None:
         print("Cleared Gatekeeper quarantine attribute")
 
 
+def safe_chown(path: Path, uid: int, gid: int) -> None:
+    if hasattr(os, "chown") and path.exists():
+        try:
+            st = path.stat()
+            if st.st_uid != uid or st.st_gid != gid:
+                os.chown(path, uid, gid)
+        except OSError:
+            pass
+
+
 def set_user_locale(user_home: Path, lang_code: str) -> None:
     """Write locale into Claude (+ Claude-3p if present) user config."""
     targets = [
@@ -1255,16 +2133,22 @@ def set_user_locale(user_home: Path, lang_code: str) -> None:
     ]
     sudo_uid = os.environ.get("SUDO_UID")
     sudo_gid = os.environ.get("SUDO_GID")
-    if not (sudo_uid and sudo_gid) and os.geteuid() == 0:
+    if not (sudo_uid and sudo_gid) and hasattr(os, "geteuid") and os.geteuid() == 0:
         # macOS `do shell script ... with administrator privileges` does not
         # provide SUDO_UID/GID; preserve the owner of the requested home.
         owner = user_home.stat()
         sudo_uid, sudo_gid = str(owner.st_uid), str(owner.st_gid)
 
     for config in targets:
-        if config.name.startswith("Claude-3p") and not config.parent.exists():
+        if config.parent.name.startswith("Claude-3p") and not config.parent.exists():
             continue
         config.parent.mkdir(parents=True, exist_ok=True)
+        if sudo_uid and sudo_gid:
+            curr = config.parent
+            while curr != user_home and curr.parent != curr:
+                safe_chown(curr, int(sudo_uid), int(sudo_gid))
+                curr = curr.parent
+            safe_chown(config, int(sudo_uid), int(sudo_gid))
         data: dict[str, Any] = {}
         if config.exists():
             try:
@@ -1281,10 +2165,39 @@ def set_user_locale(user_home: Path, lang_code: str) -> None:
             continue
         data["locale"] = lang_code
         save_json(config, data)
-        os.chmod(config, 0o600)
+        try:
+            os.chmod(config, 0o600)
+        except OSError:
+            pass
         if sudo_uid and sudo_gid:
-            os.chown(config, int(sudo_uid), int(sudo_gid))
+            safe_chown(config, int(sudo_uid), int(sudo_gid))
         print(f"Set Claude config locale: {config} -> {lang_code}")
+
+    third_party_dir = user_home / "Library/Application Support/Claude-3p"
+    if third_party_dir.is_dir():
+        for account_settings in sorted(third_party_dir.rglob("cowork_account_settings.json")):
+            if not account_settings.is_file():
+                continue
+            try:
+                settings_data = load_json(account_settings)
+            except Exception:
+                continue
+            if not isinstance(settings_data, dict):
+                continue
+            profile = settings_data.get("__account_profile")
+            if not isinstance(profile, dict) or "locale" not in profile:
+                continue
+            if profile.get("locale") == lang_code:
+                continue
+            profile["locale"] = lang_code
+            save_json(account_settings, settings_data)
+            try:
+                os.chmod(account_settings, 0o600)
+            except OSError:
+                pass
+            if sudo_uid and sudo_gid:
+                safe_chown(account_settings, int(sudo_uid), int(sudo_gid))
+            print(f"Set Claude-3p account locale: {account_settings} -> {lang_code}")
 
 
 
@@ -1293,7 +2206,7 @@ def chown_to_sudo_user(path: Path) -> None:
     sudo_uid = os.environ.get("SUDO_UID")
     sudo_gid = os.environ.get("SUDO_GID")
     if sudo_uid and sudo_gid and path.exists():
-        os.chown(path, int(sudo_uid), int(sudo_gid))
+        safe_chown(path, int(sudo_uid), int(sudo_gid))
 
 
 def load_json_object_or_backup(path: Path, dry_run: bool = False) -> dict[str, Any]:
@@ -1891,6 +2804,16 @@ def verify(app: Path, lang_code: str) -> None:
     else:
         raise SystemExit("Virtualization entitlement is missing after re-signing.")
 
+    main_entitlements = load_entitlements(app)
+    restricted_keys = load_provisioning_profile_entitlement_keys(app)
+    remaining_restricted = find_restricted_entitlement_keys(main_entitlements, restricted_keys)
+    if remaining_restricted:
+        raise SystemExit(
+            "Restricted entitlements remain after ad-hoc re-signing (would fail macOS AMFI -424): "
+            + ", ".join(remaining_restricted)
+        )
+    print("Verified no restricted entitlements remain for ad-hoc signature")
+
     result = run(["codesign", "-dv", str(app)], check=False).stdout
     for line in result.splitlines():
         if line.startswith("TeamIdentifier="):
@@ -2028,26 +2951,35 @@ def main() -> int:
     patched_app = tmp_root / "Claude.app"
 
     copy_app(args.app, patched_app)
+    runtime_locale = resolve_runtime_locale(patched_app, lang_code)
+    log(f"Runtime locale: {runtime_locale} (resource pack: {lang_code})")
     frontend_target = prepare_frontend_target(patched_app)
     try:
-        patch_language_whitelist(patched_app, lang_code)
+        patch_language_whitelist(patched_app, runtime_locale)
+        patch_frontend_index_html(patched_app, lang_code, runtime_locale)
+        installed_frame = install_frame_shell_locale_in(
+            patched_app / FRONTEND_DIR_REL, lang_code, runtime_locale
+        )
+        if installed_frame:
+            log(f"Installed frame-shell {runtime_locale}: {installed_frame} messages")
         patch_hardcoded_frontend_strings(patched_app, lang_code)
         patch_slash_command_menu(patched_app, lang_code)
         patch_language_display_names(patched_app)
-        merge_frontend_locale(patched_app, lang_code)
-        install_desktop_locale(patched_app, lang_code)
-        install_statsig_locale(patched_app, lang_code)
-        install_dynamic_locale(patched_app, lang_code)
+        merge_frontend_locale(patched_app, lang_code, runtime_locale)
+        install_desktop_locale(patched_app, lang_code, runtime_locale)
+        install_statsig_locale(patched_app, lang_code, runtime_locale)
+        install_dynamic_locale(patched_app, lang_code, runtime_locale)
         finalize_frontend_target(patched_app, frontend_target)
     finally:
         cleanup_frontend_target(frontend_target)
+    patch_desktop_shell_asar(patched_app, lang_code, runtime_locale)
     resign_app(patched_app)
     clear_quarantine(patched_app)
     if args.dry_run:
-        print(f"[dry-run] Would set Claude config locale under: {args.user_home}")
+        print(f"[dry-run] Would set Claude config locale under: {args.user_home} -> {runtime_locale}")
     else:
-        set_user_locale(args.user_home, lang_code)
-    verify(patched_app, lang_code)
+        set_user_locale(args.user_home, runtime_locale)
+    verify(patched_app, runtime_locale)
 
     backup = backup_and_replace(args.app, patched_app, args.dry_run)
     if not args.dry_run:
